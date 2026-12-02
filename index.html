@@ -568,19 +568,7 @@ const now=()=>{
 };
 const key=(y,m)=>y+'-'+String(m+1).padStart(2,'0');
 function migrate(c){c.months=c.months||{};c.payments=c.payments||[];c.price=Number(c.price)||350;c.plan=c.plan||'10/2';c.phone=(c.phone||'').replace(/\D/g,'').slice(-10);c.address=c.address||'';c.installDate=c.installDate||'';c.antenna=c.antenna||'';c.notes=c.notes||'';c.active=c.active!==false;c.sectorialId=c.sectorialId||c.sectorial_id||null;return c}
-function buildSeed(){return window.SEED_NAMES.map(name=>migrate({id:uid(),name,phone:'',plan:'10/2',price:350,active:true,months:{},payments:[]}))}
 function setMonth(c,m,paid=0,charged=true){let p=now();c.months[key(p.y,m)]={charged,paid:Number(paid)||0}}
-function applySheetSnapshot(){let p=now();clients.forEach(c=>{c.months={};c.payments=[];if(c.active)setMonth(c,p.m,0,true)});
- // Octubre marcado como pagado en las hojas visibles.
- ['Juan Antonio Vargas','Artemia Gutierrez','Xochil Rubi Carmona','Karen Rosas Franco','Alfonzo Ayala Sanchez','Eder Lopez Ramos'].forEach(n=>{let c=findName(n);if(c)setMonth(c,p.m,c.price,true)});
- // Casos claramente visibles con meses anteriores pendientes en las hojas: Itzel Rubi Bobadilla y Francisco Javier.
- ['Itzel Rubi Bobadilla','Francisco Javier'].forEach(n=>{let c=findName(n);if(c){for(let m=4;m<=p.m;m++)setMonth(c,m,0,true)}});
- // Registros cancelados/no activos visibles.
- ['Fernando Pineda','Dulce Morales Nestor','Celia Pineda Najera','Tzayuna Sanchez','Armando Junior Escobar'].forEach(n=>{let c=findName(n);if(c)c.active=false});
- save();
-}
-function findName(n){return clients.find(c=>c.name.toLowerCase().replace(/[^a-z0-9ñáéíóúü ]/gi,'').trim()===n.toLowerCase().replace(/[^a-z0-9ñáéíóúü ]/gi,'').trim())||clients.find(c=>c.name.toLowerCase().includes(n.toLowerCase().split(' ')[0]+' '+n.toLowerCase().split(' ')[1]))}
-function load(){let raw=localStorage.getItem(KEY);if(raw){try{clients=JSON.parse(raw).map(migrate);return}catch(e){}}clients=buildSeed();applySheetSnapshot()}
 function save(){localStorage.setItem(KEY,JSON.stringify(clients))}
 function md(c,m){let p=now();return c.months?.[key(p.y,m)]||{charged:false,paid:0}}
 function debt(c){let p=now(),t=0;for(let m=0;m<=p.m;m++){let x=md(c,m);if(x.charged)t+=Math.max(0,Number(x.amount??c.price)-(x.paid||0))}return t}
@@ -719,8 +707,40 @@ async function registerAdvancePayment(){
 }
 function registerPayment(){let c=clients.find(x=>x.id===selectedCobrarId);if(!c)return;let amt=Number(payAmount.value)||0;let totalDebt=debt(c);if(amt<=0)return alert('Escribe un monto válido.');if(totalDebt<=0)return alert('Este cliente no tiene adeudo pendiente.');if(amt>totalDebt)return alert('El monto no puede ser mayor al adeudo total de '+money(totalDebt)+'.');let rem=amt,p=now(),method=payMethod.value,stamp=new Date().toISOString();for(let m=0;m<=p.m&&rem>0;m++){let k=key(p.y,m),x=c.months?.[k];if(!x?.charged)continue;let due=Math.max(0,Number(x.amount??c.price)-(x.paid||0));if(due<=0)continue;let add=Math.min(due,rem);x.paid=(x.paid||0)+add;rem-=add;c.payments.push({id:uid(),date:stamp,amount:add,method,period:k,registeredBy:currentUser?.name||''})}save();render();renderCobrarList();renderCustomer();renderCaja();renderTransfers();alert('Pago registrado correctamente. Adeudo restante: '+money(debt(c))+'.')}
 function toggleMonth(id,m){if(!requireAdmin())return;let c=clients.find(x=>x.id===id);if(!c)return;let p=now(),k=key(p.y,m),x=c.months?.[k];if(x?.charged){delete c.months[k]}else{c.months[k]={charged:true,paid:0}}save();render();renderCobrarList();renderCustomer()}
-function wa(id){let c=clients.find(x=>x.id===id);if(!c?.phone)return alert('Este cliente no tiene WhatsApp.');let d=debt(c),ps=pending(c);let lines=ps.map(x=>`• ${MONTHS[x.m]}: ${money(x.rem)}`).join('%0A');let msg=`Estimado cliente ${encodeURIComponent(c.name)} Te recordamos que tu servicio de internet está próximo a vencer. Para evitar la suspensión del servicio, te invitamos a realizar tu pago. 
-Fecha límite de pago 8 de octubre`;window.open('https://wa.me/52'+c.phone+'?text='+msg,'_blank')}
+function reminderBalance(client, cutoff){
+  const months = [];
+  let totalCents = 0;
+  for (const [period, charge] of Object.entries(client.months || {}).sort(([a], [b]) => a.localeCompare(b))) {
+    const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(period);
+    if (!match || period > cutoff || !charge?.charged) continue;
+    const amount = Number(charge.amount ?? client.price);
+    const paid = Number(charge.paid ?? 0);
+    if (!Number.isFinite(amount) || !Number.isFinite(paid)) continue;
+    const cents = Math.round(amount * 100) - Math.round(paid * 100);
+    if (cents <= 0) continue;
+    months.push({ label: `${MONTHS[Number(match[2]) - 1]} de ${match[1]}`, cents });
+    totalCents += cents;
+  }
+  return { months, totalCents };
+}
+const reminderMoney = cents => new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(cents / 100) + ' MXN';
+function wa(id){
+  const client = clients.find(item => item.id === id);
+  if (!client?.phone) return alert('Este cliente no tiene WhatsApp.');
+  const digits = String(client.phone).replace(/\D/g, '');
+  const phone = digits.length === 10 ? '52' + digits : digits;
+  if (!/^52\d{10}$/.test(phone)) return alert('Revisa el número de WhatsApp del cliente.');
+  const { y, m } = now();
+  const { months, totalCents } = reminderBalance(client, key(y, m));
+  if (!totalCents) return alert('Este cliente está al corriente.');
+  const detail = months.map(({ label, cents }) => `• ${label}: ${reminderMoney(cents)}`);
+  const message = [
+    `Hola, ${client.name}. Te compartimos el saldo pendiente de tu servicio de internet al mes de ${MONTHS[m].toLowerCase()} de ${y}.`,
+    '', ...detail, '', `Total pendiente: ${reminderMoney(totalCents)}`,
+    '', 'Si ya realizaste un pago, por favor compártenos tu comprobante. Gracias.',
+  ].join('\n');
+  window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(message), '_blank', 'noopener,noreferrer');
+}
 let tronCutBusy=false;
 async function refreshCloudCuts(){
   const r=await cloudPages('cash_cuts','*','cut_date',false);
@@ -785,7 +805,7 @@ function printCaja(){window.print()}
 function exportPayments(){let arr=paymentsAll(),rows=[['Fecha','Cliente','Método','Periodo','Cobrado por','Monto']].concat(arr.map(p=>[p.date,p.client,p.method,p.period,p.registeredBy||'Sin registrar',p.amount]));let csv=rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');download(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}),'nexu_movimientos.csv')}
 function openTransfers(){if(!requireAdmin())return;transferScreen.classList.add('show');renderTransfers()}
 function renderTransfers(){let arr=paymentsAll().filter(p=>paymentMethodKind(p.method)==='transferencia'),total=arr.reduce((s,p)=>s+p.amount,0),today=arr.filter(p=>sameDay(p.date,now().day)).reduce((s,p)=>s+p.amount,0);transferBody.innerHTML=`<div class="dashGrid"><div class="panel"><h3>Total transferido histórico</h3><div class="big">${money(total)}</div></div><div class="panel"><h3>Transferencias de hoy</h3><div class="big">${money(today)}</div></div><div class="panel"><h3>Movimientos</h3><div class="big">${arr.length}</div></div><div class="panel"><h3>Clientes</h3><div class="big">${new Set(arr.map(x=>x.clientId)).size}</div></div></div><div class="panel" style="margin-top:12px"><h3>Detalle de transferencias</h3>${arr.length?`<table class="tableSmall"><tr><th>Fecha</th><th>Cliente</th><th>Periodo</th><th>Monto</th><th>Cobrado por</th></tr>${arr.map(p=>`<tr><td>${new Date(p.date).toLocaleString('es-MX')}</td><td>${esc(p.client)}</td><td>${p.period}</td><td class="money">${money(p.amount)}</td><td>${esc(p.registeredBy||'Sin registrar')}</td></tr>`).join('')}</table>`:'<div class="empty">Aún no hay pagos por transferencia.</div>'}</div>`}
-function openBulk(){let arr=clients.filter(c=>c.active&&debt(c)>0);bulkBody.innerHTML=arr.length?`<div class="notice">Solo aparecen clientes con adeudo.</div>`+arr.map(c=>`<div style="padding:11px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;align-items:center"><div><b>${esc(c.name)}</b><div class="muted">${money(debt(c))} • ${c.phone||'Sin número'}</div></div>${c.phone?`<button class="mini green" onclick="wa('${c.id}')">Abrir WhatsApp</button>`:'<span class="pill gray">Agregar número</span>'}</div>`).join(''):'<div class="empty">No hay clientes con adeudo.</div>';showModal('bulkModal')}
+function openBulk(){const {y,m}=now();const cutoff=key(y,m);const arr=clients.filter(c=>c.active).map(c=>({c,totalCents:reminderBalance(c,cutoff).totalCents})).filter(({totalCents})=>totalCents>0);bulkBody.innerHTML=arr.length?`<div class="notice">Solo aparecen clientes con adeudo.</div>`+arr.map(({c,totalCents})=>`<div style="padding:11px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;align-items:center"><div><b>${esc(c.name)}</b><div class="muted">${reminderMoney(totalCents)} • ${c.phone||'Sin número'}</div></div>${c.phone?`<button class="mini green" onclick="wa('${c.id}')">Abrir WhatsApp</button>`:'<span class="pill gray">Agregar número</span>'}</div>`).join(''):'<div class="empty">No hay clientes con adeudo.</div>';showModal('bulkModal')}
 function getInstalaciones(){return window.__cloudInstallations||[]}
 function saveInstalaciones(x){window.__cloudInstallations=Array.isArray(x)?x:[];return true}
 function openInstalaciones(){renderInstalaciones();showScreen('instalacionesScreen')}
@@ -922,7 +942,6 @@ function backup(){if(!requireAdmin())return;download(new Blob([JSON.stringify({v
 function restore(){alert('Restauración directa deshabilitada: solicita una restauración verificada de Supabase. No se modificó ningún registro.');}
 function download(blob,name){let a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 function showModal(id){document.getElementById(id).classList.add('show')}function closeModal(id){document.getElementById(id).classList.remove('show')}function closeScreen(id){const screen=document.getElementById(id);if(!screen)return;clearTimeout(screen.__closeTimer);screen.classList.add('leaving');screen.__closeTimer=window.setTimeout(()=>{if(screen.classList.contains('leaving'))screen.classList.remove('show','leaving')},220)}
-window.SEED_NAMES=["Mayte Monge", "Mayra Ayala", "Javier Cazares", "Daniela Belen Lopez", "David Ayala", "Erika Jazmin Galicia", "Jahir Morales", "Ana Laura Camacho", "Noemi Lopez C.", "Tomas Moctezuma", "Isabel Carmona", "Lorenzo Romero R.", "Jorge Ayala", "Luis Alberto Carmona", "Celia Sanchez Cazares", "Hodalys Ayala", "Irma Gutierrez", "Tereza Campos", "Abigail Aroche", "Francisco Javier", "Maria Maribel Ayala", "Misael Camacho", "Araceli Sanchez Rivas", "Ines Camacho Monge", "Maria Keidi Montes", "Aldo Rodrigo Lopez", "Fernanda Jimena Torres", "Eugenio Rosas Galicia", "Neyzer Galicia Escobar", "Mauro Monge Ayala", "Clara Lopez Ayala", "Ramon Moctezuma M", "Santa Aguilar Rivas", "Juan Antonio Vargas", "Maria Guadalupe Galicia", "Lorena Ramos Ayala", "Rosa Maria Reyes Ruiz", "Yatzelli Castillo", "Artemia Gutierrez", "Agustina Vergara", "Fernando Ayala G.", "Maria Elena Cazares", "Inocencio Monge", "Alondra Sanchez Galicia", "Leticia Ayala Camacho", "Ana Guadalupe Ocadiz", "Cirino Cazares", "Esthefane Lopez", "Indra Itzel Sanchez", "Leticia Rivera Ramirez", "Mario Alfredo", "Ramon Pineda", "Diana Itzel", "Victor Daniel Aroche", "Marlen Hernandez", "Ana Leticia Camacho", "Erika Liliana Lopez", "America Cristal", "Fredi David Gutierrez", "Basiliza Neri Flores", "Laura Ofelia Franco", "Cecilia Ayala Galicia", "Itzel Rubi Bobadilla", "Xochil Rubi Carmona", "Aldo Espinoza", "Naydelin Gutierrez", "Jorge Cazares Rivas", "Araceli Morales Sanchez", "Noemi Sanchez Anzures", "Fidel Monge Ayala", "Nayeli Monge Garcia", "Mariam Carmona Pineda", "Armando Junior Escobar", "Rogelia Galicia Sanchez", "Adalina Gutierrez Monge", "Diego German Valerio", "Anabel Sanchez Moc", "Armando Duvan", "Esmeralda Camacho M.", "Catalina Pizarro Escobar", "Gabriela Gallardo Anzures", "Sandra Elizabeth Cazares", "Juan Carlos Sanchez R", "Hugo Ayala Gutierrez", "Marta De La Torre Castro", "Luis Antonio Ayala Garcia", "Maria Paz Moctezuma A", "Floricela Sanchez Galicia", "Karen Rosas Franco", "Hodalys Gutierrez", "Yuliana Villalba Vargas", "Rodrigo Sanchez", "Raul Vargas Alcantar", "Dora Alejandra Garcia C.", "Aurelio Garcia Aguilar", "Esmeralda Anzures Yañez", "Brenda Anai Monge Ayala", "Noemi Sanchez Anzures F.", "Celia Pineda Najera", "Leticia Espinoza Galicia", "Angel Arturo Ayala", "Miguel Monge Yañez", "Chrystian Amaury Bernave", "Norma Sanchez Morales", "Anayeli Sanchez Gutierrez", "Alexander Sanchez C.", "Vicente Sanchez Galicia", "Ulices Israel Moctezuma", "Miriam Sanchez Cazares", "Sofia Sanchez Camacho", "Brayan Camacho F.", "Hortencia Estrada Lopez", "Rubi Denisse Ayala", "Jorge Luis Sanchez", "Jonathan Uriel Fonseca", "Tzayuna Sanchez", "Rosalva Gutierrez", "Suzana Colon", "Moyra Gatica Ayala", "O Fer Gabia", "Mercedes Ayala", "Ethel Alejandra Villalobos", "Imelda Ramos Ramos", "Epifania Yañez", "Alfonzo Ayala Sanchez", "Gustavo Sanchez", "Gloria Camacho Yañez", "Yessica Escobar", "Belem Ayala Pineda", "Dulce Morales Nestor", "Reyna Ayala", "Hernaldo Pineda", "Jonathan Alexis Sanchez", "Itzel Elizabeth Gutierrez", "Celia Sanchez (Casa)", "Claudia Moctezuma Rivas", "Alvaro Sanchez", "Liliana Monge", "Victor Hugo Trujillo", "Daniel Farias", "Maria del Rosario Sanchez", "Armando Uri Ayala", "Anayeli Vargas", "Luis Antonio Cazares", "Fernando Pineda", "Armando Aguilar", "Luis Javier Heredia", "Alma Yolanda", "Bertha", "Veronica Ayala", "Maria Elena Camacho", "Lorena Ayala", "Laura Yucan Zuniga", "Yoravet Jimenez", "Ximena Sanchez Anzures", "Luciana Arenas", "Mona del Carmen", "Fatima Isabel Garcia", "Adriana Garcia Pura", "Yuliza Sanchez", "Eder Lopez Ramos", "Laura Monse Ayala", "Elsa Ayala", "Maria Fernanda Sanchez", "Javier Sanchez", "Adriana Ayala Ayala", "Laura Fonseca Rivas", "Martha Patricia Flores", "Elizabeth Torres I", "Deysi Jazmin Gutierrez", "Mario Eloisa Flores", "Alfredo Maldonado", "Isabel Camacho Diaz", "Livia Rosas Rosas", "Oscar Monco Sarmiento", "Alejandro Escobar", "Noe Armando Monge", "German Lisandro Moc", "Melan Monserrat A", "Alejandro Cazares", "Maria Pilar Sanchez", "Marco Leonor Ayala", "Lucia Cazares", "Yasmith Sanchez", "Alma Gabriela Carmona"];
 const SECTOR_STORAGE='nexu_sectoriales_v1';
 const DEFAULT_SECTORS=[
  {id:'s8',name:'Sectorial 8',posicion:'Magle',clients:16,zone:'Cerro'},
